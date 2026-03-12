@@ -1,0 +1,175 @@
+name: CI - Terraform Validation
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+  pull-requests: write
+
+jobs:
+  linting:
+    name: TFLint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup TFLint
+        uses: terraform-linters/setup-tflint@v4
+        with:
+          tflint_version: v0.61.0
+
+      - name: Init TFLint
+        run: tflint --init
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Run TFLint
+        run: tflint --recursive --minimum-failure-severity=error
+
+  security-scan:
+    name: Trivy Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          scan-type: config
+          scan-ref: .
+          format: sarif
+          output: trivy-results.sarif
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+
+      - name: Upload SARIF report
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-results.sarif
+
+  validation-summary:
+    name: Validation Summary
+    runs-on: ubuntu-latest
+    needs: [linting, security-scan]
+    if: always()
+    steps:
+      - name: Generate validation report
+        id: gate
+        env:
+          LINTING_STATUS: ${{ needs.linting.result }}
+          SECURITY_STATUS: ${{ needs.security-scan.result }}
+        run: |
+          echo "# CI Validation Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Step | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|------|--------|" >> $GITHUB_STEP_SUMMARY
+
+          if [ "$LINTING_STATUS" = "success" ]; then
+            echo "| TFLint Linting | ✅ Passed |" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "| TFLint Linting | ❌ Failed ($LINTING_STATUS) |" >> $GITHUB_STEP_SUMMARY
+          fi
+
+          if [ "$SECURITY_STATUS" = "success" ]; then
+            echo "| Trivy Security Scan | ✅ Passed |" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "| Trivy Security Scan | ❌ Failed ($SECURITY_STATUS) |" >> $GITHUB_STEP_SUMMARY
+          fi
+
+          if [ "$LINTING_STATUS" = "success" ] && [ "$SECURITY_STATUS" = "success" ]; then
+            echo "validation_result=passed" >> $GITHUB_OUTPUT
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "## ✅ Validation Passed — pipeline liberada para Terraform Plan" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "validation_result=failed" >> $GITHUB_OUTPUT
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "## ❌ Validation Failed — pipeline bloqueada" >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: Apply PR label
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VALIDATION_RESULT: ${{ steps.gate.outputs.validation_result }}
+        run: |
+          PR_NUMBER=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+            --jq '.[0].number' 2>/dev/null || echo "")
+          if [ -n "$PR_NUMBER" ] && [ "$PR_NUMBER" != "null" ]; then
+            if [ "$VALIDATION_RESULT" = "passed" ]; then
+              gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
+                --add-label "validation-passed" \
+                --remove-label "validation-failed" 2>/dev/null || true
+            else
+              gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
+                --add-label "validation-failed" \
+                --remove-label "validation-passed" 2>/dev/null || true
+            fi
+          fi
+
+      - name: Fail pipeline if validation did not pass
+        if: steps.gate.outputs.validation_result != 'passed'
+        run: exit 1
+
+  terraform-plan:
+    name: Terraform Plan
+    runs-on: ubuntu-latest
+    needs: [validation-summary]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ vars.TF_VERSION }}
+
+      - name: Terraform Init
+        working-directory: infra
+        run: terraform init -backend-config="bucket=${{ vars.TF_BACKEND_BUCKET }}"
+
+      - name: Terraform Plan
+        id: plan
+        working-directory: infra
+        run: |
+          terraform plan -out=tfplan.binary 2>&1 | tee plan-output.txt
+          terraform show -no-color tfplan.binary > plan-text.txt
+
+      - name: Publish plan as PR comment
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PR_NUMBER=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+            --jq '.[0].number' 2>/dev/null || echo "")
+          if [ -n "$PR_NUMBER" ] && [ "$PR_NUMBER" != "null" ]; then
+            PLAN_OUTPUT=$(head -100 infra/plan-text.txt)
+            gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body "$(cat <<'EOF'
+## Terraform Plan
+
+\`\`\`
+$PLAN_OUTPUT
+\`\`\`
+EOF
+)"
+          fi
+
+      - name: Upload Terraform Plan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan
+          path: |
+            infra/tfplan.binary
+            infra/plan-text.txt
+          retention-days: 5

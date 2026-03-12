@@ -1,0 +1,130 @@
+name: CD - Terraform Apply
+
+on:
+  workflow_run:
+    workflows:
+      - "CI - Terraform Validation"
+    types:
+      - completed
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      ci_run_id:
+        description: "ID do workflow run de CI contendo o artefato do plan"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  terraform-apply:
+    name: Terraform Apply
+    runs-on: ubuntu-latest
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ vars.TF_VERSION }}
+
+      - name: Download Terraform Plan artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan
+          path: infra
+          run-id: ${{ github.event_name == 'workflow_dispatch' && inputs.ci_run_id || github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Terraform Init
+        working-directory: infra
+        run: terraform init -backend-config="bucket=${{ vars.TF_BACKEND_BUCKET }}"
+
+      - name: Terraform Apply
+        working-directory: infra
+        run: terraform apply -auto-approve tfplan.binary
+
+      - name: Smoke Tests
+        working-directory: infra
+        run: |
+          echo "## Smoke Tests" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          CLUSTER_NAME=$(terraform output -raw cluster_name 2>/dev/null || echo "")
+          VPC_ID=$(terraform output -raw vpc_id 2>/dev/null || echo "")
+          DB_ENDPOINT=$(terraform output -raw db_endpoint 2>/dev/null || echo "")
+
+          FAILED=0
+
+          # Smoke test: EKS
+          if [ -n "$CLUSTER_NAME" ]; then
+            EKS_STATUS=$(aws eks describe-cluster \
+              --name "$CLUSTER_NAME" \
+              --query 'cluster.status' \
+              --output text 2>/dev/null || echo "ERROR")
+            echo "EKS Cluster ($CLUSTER_NAME): $EKS_STATUS"
+            if [ "$EKS_STATUS" = "ACTIVE" ]; then
+              echo "| EKS Cluster | ✅ ACTIVE |" >> $GITHUB_STEP_SUMMARY
+            else
+              echo "| EKS Cluster | ❌ $EKS_STATUS |" >> $GITHUB_STEP_SUMMARY
+              FAILED=1
+            fi
+          else
+            echo "| EKS Cluster | ⚠️ Output não disponível |" >> $GITHUB_STEP_SUMMARY
+          fi
+
+          # Smoke test: VPC
+          if [ -n "$VPC_ID" ]; then
+            VPC_STATE=$(aws ec2 describe-vpcs \
+              --vpc-ids "$VPC_ID" \
+              --query 'Vpcs[0].State' \
+              --output text 2>/dev/null || echo "ERROR")
+            echo "VPC ($VPC_ID): $VPC_STATE"
+            if [ "$VPC_STATE" = "available" ]; then
+              echo "| VPC | ✅ available |" >> $GITHUB_STEP_SUMMARY
+            else
+              echo "| VPC | ❌ $VPC_STATE |" >> $GITHUB_STEP_SUMMARY
+              FAILED=1
+            fi
+          else
+            echo "| VPC | ⚠️ Output não disponível |" >> $GITHUB_STEP_SUMMARY
+          fi
+
+          # Smoke test: RDS
+          if [ -n "$DB_ENDPOINT" ]; then
+            DB_HOST=$(echo "$DB_ENDPOINT" | cut -d: -f1)
+            DB_STATUS=$(aws rds describe-db-instances \
+              --query "DBInstances[?Endpoint.Address=='$DB_HOST'].DBInstanceStatus" \
+              --output text 2>/dev/null || echo "ERROR")
+            echo "RDS ($DB_HOST): $DB_STATUS"
+            if [ "$DB_STATUS" = "available" ]; then
+              echo "| RDS | ✅ available |" >> $GITHUB_STEP_SUMMARY
+            else
+              echo "| RDS | ❌ ${DB_STATUS:-não encontrado} |" >> $GITHUB_STEP_SUMMARY
+              FAILED=1
+            fi
+          else
+            echo "| RDS | ⚠️ Output não disponível |" >> $GITHUB_STEP_SUMMARY
+          fi
+
+          if [ "$FAILED" -eq 1 ]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "❌ Um ou mais smoke tests falharam." >> $GITHUB_STEP_SUMMARY
+            exit 1
+          else
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "✅ Todos os smoke tests passaram." >> $GITHUB_STEP_SUMMARY
+          fi
